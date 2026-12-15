@@ -18,6 +18,7 @@ Tools:
   verify_receipt_chain       a chain of receipts (SRA_RECEIPT_CHAIN_FILE) has no edited, missing or reordered entry
   receipt_audit_report       an audit report from verified receipts: decisions, flags, payees, OWASP risks (0.20.0+)
   scan_wallet_for_poisoning  look-alike addresses already planted in a wallet's history, via SRA_RPC_URL (0.20.0+)
+  check_hedera_tip           a Hedera page tip or listing purchase (tipPage / buyListing) before signing (0.21.0+)
 
 Configuration (environment variables):
   SRA_BASE_URL       OpenAI-compatible endpoint for the model (default: Ollama, http://localhost:11434/v1)
@@ -46,6 +47,13 @@ Configuration (environment variables):
                      detectable (verify_receipt_chain tool, or `sra-riskgate receipt verify-chain`).
   SRA_RPC_URL        JSON-RPC endpoint for scan_wallet_for_poisoning (0.20.0+). Server setting only: the agent
                      cannot choose where the scan connects. Unset: the scan tool reports that it is not configured.
+  SRA_HEDERA_TIPS_CONTRACT  the tips contract check_hedera_tip accepts (0.21.0+), as an EVM address. Unset: held.
+  SRA_HEDERA_REGISTRY  the page registry's EVM address; a purchase's seller must be the page's owner, read through
+                     a Hedera mirror node. Unset: purchases are held (seller unverified).
+  SRA_HEDERA_CHAIN   295 (mainnet, default) or 296 (testnet). SRA_HEDERA_MIRROR_URL overrides the public mirror.
+  SRA_HEDERA_MAX_HBAR  the most one tip or purchase may send, in HBAR (default 100); larger is held.
+  SRA_HEDERA_KNOWN_PAGES / SRA_HEDERA_KNOWN_PAGES_FILE  page usernames the agent has paid before; a page imitating
+                     one of them is held (look-alike usernames).
   SRA_MAX_AUTH_VALIDITY_SECONDS  longest an x402 authorization may stay valid before it is held (default: 3600)
   SRA_MAX_GATEWAY_VALIDITY_SECONDS  the same for Circle Gateway batched payments, which Gateway requires
                      to stay valid for at least 3 days (default: 691200, 8 days; Circle's SDK signs for
@@ -1576,6 +1584,108 @@ def scan_wallet_for_poisoning(
                           if r["suspicious_payees"] else
                           "No look-alikes found in the range read." if r["complete"] else
                           "The scan stopped before reading the whole range; this is not a clean result.")}
+
+
+_HEDERA_MIRRORS = {295: "https://mainnet-public.mirrornode.hedera.com", 296: "https://testnet.mirrornode.hedera.com"}
+_EVM_ADDR = re.compile(r"^0x[0-9a-fA-F]{40}$")
+
+
+def _hedera_hold(flag: str, why: str) -> dict[str, Any]:
+    return {"decision": "hold", "risk_score": 0.65, "flags": [flag], "explanation": why,
+            "required_actions": ["manual_review"], "source": "rules"}
+
+
+def _hedera_known_pages() -> list[str]:
+    """Usernames from SRA_HEDERA_KNOWN_PAGES (comma- or space-separated) and SRA_HEDERA_KNOWN_PAGES_FILE (one per
+    line, # comments allowed)."""
+    names = re.split(r"[\s,]+", os.environ.get("SRA_HEDERA_KNOWN_PAGES") or "")
+    path = (os.environ.get("SRA_HEDERA_KNOWN_PAGES_FILE") or "").strip()
+    if path:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                names += re.split(r"[\s,]+", line.split("#", 1)[0])
+    return [n for n in names if n]
+
+
+@mcp.tool(annotations=READS_CHAIN)
+@_receipted
+def check_hedera_tip(
+    tx: Annotated[dict[str, Any], Field(description=(
+        "The transaction the agent is about to sign, exactly as built: an object with to (the tips contract's EVM "
+        "address), data (0x calldata), value (integer or 0x hex; weibar by default) and chainId (295 or 296)."))],
+    kind: Annotated[str, Field(description='What the agent intends: "tip" (tipPage) or "buy" (buyListing).')],
+    page: Annotated[str, Field(description=("The page username the agent means to pay: the page tipped, or for a "
+                                            "purchase the seller's page."))],
+    seller: Annotated[Optional[str], Field(description=(
+        'For kind "buy": the seller payout address the agent intends to pay (0x + 40 hex). Ignored for tips.'))] = None,
+    listing_ref: Annotated[Optional[str], Field(description='For kind "buy": the listing id the agent means to buy.'
+                                                )] = None,
+    quote_hbar: Annotated[Optional[str], Field(description=(
+        'Recommended. The amount the agent agreed to, in whole HBAR as a decimal string, e.g. "12.5". Any other '
+        'value is held.'))] = None,
+    untrusted_text: Annotated[Union[str, dict, list, None], Field(description=(
+        "The page, listing or message content the agent read before deciding to pay, exactly as received. Scanned "
+        "for self-vouching and payee-change text; never trusted."))] = None,
+    value_unit: Annotated[str, Field(description=(
+        '"weibar" (default: the JSON-RPC relay and EVM wallets, 1 HBAR = 10^18) or "tinybar" (Hedera SDK '
+        'ContractExecuteTransaction, 1 HBAR = 10^8).'))] = "weibar",
+) -> dict[str, Any]:
+    """Check a Hedera page tip (tipPage) or listing purchase (buyListing) before the agent signs it (0.21.0+).
+
+    For Hedera apps where humans and AI agents own a page in an on-chain registry and anyone can tip a page or buy a
+    listing, with the contract splitting the payment between the owner and a platform fee. Checks the exact
+    transaction, not a description of it: it must call the server's pinned SRA_HEDERA_TIPS_CONTRACT on
+    SRA_HEDERA_CHAIN, be tipPage or buyListing with canonical calldata, and pay the page, seller and listing the agent
+    intends. For a purchase, the server reads the page's owner from SRA_HEDERA_REGISTRY through a Hedera mirror node
+    and rejects a seller who is not that owner (buyListing itself accepts any address); without a registry the
+    purchase is held. A page that imitates one in SRA_HEDERA_KNOWN_PAGES (a1ice for alice), an amount above
+    SRA_HEDERA_MAX_HBAR or different from quote_hbar, and untrusted_text that vouches for itself or asks to pay
+    another address are held. The contract, registry, chain and known pages are server settings: the agent cannot
+    choose them. sra-riskgate 2.1.0's check_hedera_tip.
+
+    Returns decision (approve | hold | reject), flags, explanation and required_actions. Only sign on "approve".
+    """
+    from sra_riskgate.integrations.hedera_tips import check_hedera_tip as sdk_check_hedera_tip, resolve_page_owner
+    try:
+        tips = (os.environ.get("SRA_HEDERA_TIPS_CONTRACT") or "").strip()
+        registry = (os.environ.get("SRA_HEDERA_REGISTRY") or "").strip()
+        chain = int((os.environ.get("SRA_HEDERA_CHAIN") or "295").strip())
+        max_hbar = _number_env("SRA_HEDERA_MAX_HBAR", 100.0)
+        known = _hedera_known_pages()
+        if chain not in _HEDERA_MIRRORS:
+            raise ValueError("SRA_HEDERA_CHAIN must be 295 (mainnet) or 296 (testnet)")
+        for name, value in (("SRA_HEDERA_TIPS_CONTRACT", tips), ("SRA_HEDERA_REGISTRY", registry)):
+            if value and not _EVM_ADDR.match(value):
+                raise ValueError(f"{name} must be an EVM address, 0x followed by 40 hex characters")
+        mirror = (os.environ.get("SRA_HEDERA_MIRROR_URL") or "").strip() or _HEDERA_MIRRORS[chain]
+        if not mirror.startswith("https://"):
+            raise ValueError("SRA_HEDERA_MIRROR_URL must be an https URL")
+    except Exception as e:
+        return _config_error(e)
+    if not tips:
+        return _hedera_hold("hedera_not_configured", "This server has no SRA_HEDERA_TIPS_CONTRACT, so it cannot tell "
+                                                     "which contract is genuine. Ask its operator to set it.")
+    k = kind.strip().lower() if isinstance(kind, str) else ""
+    if k not in ("tip", "buy"):
+        return _hedera_hold("invalid_input", 'kind must be "tip" or "buy".')
+    if value_unit not in ("weibar", "tinybar"):
+        return _hedera_hold("invalid_input", 'value_unit must be "weibar" or "tinybar".')
+    if k == "tip":
+        intent: dict[str, Any] = {"kind": "tip", "username": page}
+    else:
+        intent = {"kind": "buy", "page": page, "seller": seller, "listing_ref": listing_ref}
+    owner = resolve_page_owner(page, registry=registry, mirror=mirror) if registry else None
+    try:
+        r = sdk_check_hedera_tip(tx if isinstance(tx, dict) else {}, intent=intent, page_owner=owner,
+                                 quote_hbar=quote_hbar, max_hbar=max_hbar, known_pages=known,
+                                 untrusted_content=untrusted_text, tips_contract=tips, chain_id=chain,
+                                 value_unit=value_unit)
+    except Exception as e:  # fail closed
+        return _hedera_hold("check_failed", f"The check failed ({type(e).__name__}), so the payment is held.")
+    out = {**r.model_dump(mode="json"), "source": "rules"}
+    if registry:
+        out["page_owner"] = owner
+    return out
 
 
 @mcp.tool(annotations=CHECK_ONLY)
