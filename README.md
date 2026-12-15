@@ -29,6 +29,7 @@ and USDG once the server enables them with `SRA_ALLOWED_TOKENS`.
 | `verify_receipt_chain` | Checks a chain of receipts (0.19.0+): none edited, deleted, inserted or reordered. With no arguments, checks the server's own `SRA_RECEIPT_CHAIN_FILE` | `SRA_RECEIPT_KEY` |
 | `receipt_audit_report` | An audit report from verified receipts (0.20.0+): decisions by tool, flags, payees and amounts, the OWASP LLM / Agentic risks each flag addresses, and whether the chain is intact; receipts that do not verify are excluded. Optional Markdown to share | `SRA_RECEIPT_KEY` |
 | `scan_wallet_for_poisoning` | Finds look-alike addresses already planted in a wallet's history (0.20.0+): each address imitating one of its payees, how it was planted (zero-value transfer, fake token, dust) and the transactions, plus payees already paid that look like each other | `SRA_RPC_URL` |
+| `check_hedera_tip` | Checks a Hedera page tip (`tipPage`) or listing purchase (`buyListing`) before the agent signs it (0.21.0+): pinned contract and chain, strict calldata, the page, seller and listing the agent intends, seller bound to the page's registry owner, look-alike usernames, amount limit and agreed quote, self-vouching or payee-change text | `SRA_HEDERA_TIPS_CONTRACT` (and `SRA_HEDERA_REGISTRY` for purchases) |
 | `check_payment_with_model` | Full review by [SRA-RiskGate-4B](https://huggingface.co/sriram1983007/SRA-RiskGate-4B) of the policy, the payment and your verification results | The model running locally |
 
 Every tool fails closed. Malformed input is rejected, and if the model is unreachable or answers
@@ -143,6 +144,11 @@ ollama pull sriram1983007/sra-riskgate
 | `SRA_LOOKALIKE_CHECK` | `standard` | `strict` (0.18.0+) also rejects a payee imitating a known one by only 3 characters at each end. Needs `SRA_KNOWN_RECIPIENTS` |
 | `SRA_NEW_COUNTERPARTY` | `hold` | `allow` (0.19.0+) keeps the look-alike check against `SRA_KNOWN_RECIPIENTS` but no longer holds every payee not in the list: for agents that pay many new services |
 | `SRA_RPC_URL` | unset | JSON-RPC endpoint for `scan_wallet_for_poisoning` (0.20.0+). A server setting: the agent passes only the wallet and the number of blocks, never where to connect. The URL is never included in tool output |
+| `SRA_HEDERA_TIPS_CONTRACT` | unset | The tips contract `check_hedera_tip` accepts, as an EVM address (0.21.0+). Unset: Hedera tips and purchases are held |
+| `SRA_HEDERA_REGISTRY` | unset | The page registry's EVM address. A purchase's seller must be the page's owner, which the server reads itself through a Hedera mirror node. Unset: purchases are held |
+| `SRA_HEDERA_CHAIN` / `SRA_HEDERA_MIRROR_URL` | `295` / public mirror | `296` for testnet; an https mirror node of your own |
+| `SRA_HEDERA_MAX_HBAR` | `100` | The most one Hedera tip or purchase may send, in HBAR; larger is held |
+| `SRA_HEDERA_KNOWN_PAGES` / `SRA_HEDERA_KNOWN_PAGES_FILE` | unset | Page usernames the agent has paid before; a page imitating one (`a1ice` for `alice`) is held |
 | `SRA_RECEIPT_CHAIN_FILE` | unset | With `SRA_RECEIPT_KEY`: a JSON Lines file (0.19.0+). Each receipt is linked to the one before it and appended, so a deleted or reordered decision is detectable |
 | `SRA_BLOCKED_ADDRESSES` / `SRA_BLOCKED_ADDRESSES_FILE` | unset | Addresses to always reject, same formats |
 | `SRA_MAX_AUTH_VALIDITY_SECONDS` | `3600` | Longest an x402 authorization may stay valid before it is held |
@@ -281,6 +287,23 @@ uses the strict look-alike rule (every attack shape among the 179 real attacks i
 cannot change that setting itself. `complete: false` means the range was not fully read, so no findings is not a
 clean result. The same scan runs from a terminal with `uvx sra-riskgate scan 0x… --rpc URL --write-policy p.json`.
 
+### Hedera page tips and listings (0.21.0+)
+
+On Hedera apps where humans and AI agents own a page in an on-chain registry, anyone can tip a page (`tipPage`) or
+buy a listing (`buyListing`), and the contract splits each payment between the owner and a platform fee. Run this
+server next to the app's own MCP server and have the agent call `check_hedera_tip` with the exact transaction before
+it signs:
+
+```json
+"env": { "SRA_HEDERA_TIPS_CONTRACT": "0xTips...", "SRA_HEDERA_REGISTRY": "0xRegistry...",
+         "SRA_HEDERA_KNOWN_PAGES": "alice bob" }
+```
+
+The contract, registry, chain and known pages are server settings, so a manipulated agent cannot point the check at
+another contract or vouch for a page. For a purchase the server reads the page's owner from the registry itself and
+rejects any other seller: `buyListing` contracts typically accept any payout address, so a listing or page that
+tells the agent to pay "our new wallet" is stopped before signing.
+
 ## Tool annotations
 
 Every tool declares MCP tool annotations, so clients know none of them sends or signs anything:
@@ -288,7 +311,7 @@ Every tool declares MCP tool annotations, so clients know none of them sends or 
 payment tools record approved payments in the local ledger, so they declare `readOnlyHint: false` and
 `idempotentHint: false`. `openWorldHint` is `true` only for
 `check_payment_with_model`, which calls your model endpoint, `scan_wallet_for_poisoning`, which reads your
-`SRA_RPC_URL` node, and, when a screening provider is configured, for the six payment tools, which then call it.
+`SRA_RPC_URL` node, `check_hedera_tip`, which reads the page registry through a Hedera mirror node, and, when a screening provider is configured, for the six payment tools, which then call it.
 Everything else runs entirely offline.
 
 ## How agents should use it

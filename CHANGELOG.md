@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.21.0 — 2026-12-14
+
+- **New tool `check_hedera_tip`** (sra-riskgate 2.1.0): checks a Hedera page tip (`tipPage`) or listing purchase
+  (`buyListing`) before the agent signs it. The transaction must call the server's pinned
+  **`SRA_HEDERA_TIPS_CONTRACT`** on **`SRA_HEDERA_CHAIN`** (295 or 296) with canonical calldata, and pay the page,
+  seller and listing the agent intends. For a purchase the server reads the page's owner from
+  **`SRA_HEDERA_REGISTRY`** through a Hedera mirror node (**`SRA_HEDERA_MIRROR_URL`**, https only) and rejects any
+  other seller; without a registry, purchases are held. Look-alike usernames against
+  **`SRA_HEDERA_KNOWN_PAGES`** / `_FILE`, amounts above **`SRA_HEDERA_MAX_HBAR`** (default 100) or different from the
+  agreed quote, and self-vouching or payee-change text are held. Unconfigured: held. Bad settings: configuration
+  error (reject).
+- `check_hedera_tip` declares `openWorldHint: true` (the mirror-node read); it never signs or sends anything.
+- Requires sra-riskgate 2.1.0. No decision changes in the other tools.
+
 ## 0.20.0 — 2026-11-21
 
 - **New tool `scan_wallet_for_poisoning`** (sra-riskgate 1.14.0): finds look-alike addresses already planted in a
